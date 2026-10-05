@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { STAGES } from '../data/mock'
-import { startRun, streamRunEvents, type RunEvent } from '../api/client'
+import { STAGES, STAGES_BY_STORY, type Stage } from '../data/mock'
+import { startRun, stopRun, streamRunEvents, type RunEvent } from '../api/client'
 
 type Status = 'queued' | 'running' | 'retry' | 'done'
-interface LiveRunProps { enabled: boolean; startRequest: { storyId: string; title: string; nonce: number } | null; onComplete: (runId: string) => void; onRunState: (busy: boolean) => void; onReset: () => void; resetSignal: number }
+const ROLE_LABELS: Record<(typeof STAGES)[number]['agent'], string> = { planner: 'Planner', coder: 'Developer', tester: 'QA', reviewer: 'Reviewer' }
+interface LiveRunProps { enabled: boolean; startRequest: { storyId: string; title: string; nonce: number; revisionOf?: string; comment?: string } | null; onComplete: (runId: string) => void; onRunState: (busy: boolean) => void; onReset: () => void; resetSignal: number }
 
 function StageArt({ index }: { index: number }) {
   const glyphs = [
@@ -18,6 +19,7 @@ function StageArt({ index }: { index: number }) {
 }
 
 export function LiveRun({ enabled, startRequest, onComplete, onRunState, onReset, resetSignal }: LiveRunProps) {
+  const [activeStages, setActiveStages] = useState<Stage[]>(STAGES)
   const [statuses, setStatuses] = useState<Status[]>(STAGES.map(() => 'queued'))
   const [logs, setLogs] = useState<string[][]>(STAGES.map(() => []))
   const [running, setRunning] = useState(false)
@@ -27,35 +29,43 @@ export function LiveRun({ enabled, startRequest, onComplete, onRunState, onReset
   const [runStatus, setRunStatus] = useState('IDLE')
   const cancelRef = useRef<(() => void) | undefined>()
   const generation = useRef(0)
+  const activeRunId = useRef('')
   const [resetDisabled, setResetDisabled] = useState(true)
   useEffect(() => { return () => cancelRef.current?.() }, [])
   useEffect(() => {
     if (!resetSignal) return
     generation.current += 1
+    void stopRun(activeRunId.current).catch(() => undefined)
+    activeRunId.current = ''
     cancelRef.current?.(); cancelRef.current = undefined
-    setRunning(false); onRunState(false); setStatuses(STAGES.map(() => 'queued')); setLogs(STAGES.map(() => [])); setProgress(0); setTokens(0); setSub('Agent switched off. The run was stopped.'); setRunStatus('IDLE'); setResetDisabled(true)
+    setRunning(false); onRunState(false); setActiveStages(STAGES); setStatuses(STAGES.map(() => 'queued')); setLogs(STAGES.map(() => [])); setProgress(0); setTokens(0); setSub('Agent switched off. The run was stopped.'); setRunStatus('IDLE'); setResetDisabled(true)
   }, [resetSignal, onRunState])
 
   const handleEvent = (event: RunEvent, currentRunId: string) => {
     if (event.type === 'stage-start') { setStatuses(old => old.map((s, i) => i === event.stage ? 'running' : s)); window.dispatchEvent(new CustomEvent('agent-stage', { detail: { agent: event.agent, state: 'on' } })) }
     if (event.type === 'stage-log') { setLogs(old => old.map((items, i) => i === event.stage ? [...items, event.message ?? ''] : items)); setTokens(n => n + (event.tokens ?? 0)); if (event.message?.includes('failure')) setStatuses(old => old.map((s, i) => i === event.stage ? 'retry' : s)) }
-    if (event.type === 'stage-done') { setStatuses(old => old.map((s, i) => i === event.stage ? 'done' : s)); setProgress(Math.round(((event.stage + 1) / STAGES.length) * 100)); if (event.agent) window.dispatchEvent(new CustomEvent('agent-stage', { detail: { agent: event.agent, state: 'done' } })) }
+    if (event.type === 'stage-done') { setStatuses(old => old.map((s, i) => i === event.stage ? 'done' : s)); setProgress(Math.round(((event.stage + 1) / activeStages.length) * 100)); if (event.agent) window.dispatchEvent(new CustomEvent('agent-stage', { detail: { agent: event.agent, state: 'done' } })) }
     if (event.type === 'complete') {
-      setRunning(false); onRunState(false); setRunStatus('DONE. PULL REQUEST OPEN'); setResetDisabled(false); cancelRef.current = undefined; onComplete(currentRunId)
+      activeRunId.current = ''; setRunning(false); onRunState(false); setRunStatus(event.message ? 'DONE. LOCAL REVIEW READY' : 'DONE. PULL REQUEST OPEN'); if (event.message) setSub(event.message); setResetDisabled(false); cancelRef.current = undefined; onComplete(currentRunId)
       document.getElementById('pr')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
     }
+    if (event.type === 'stopped') { activeRunId.current = ''; setRunning(false); onRunState(false); setRunStatus('STOPPED BY HUMAN'); setSub(event.message ?? 'Run stopped.'); setResetDisabled(false); cancelRef.current = undefined }
+    if (event.type === 'failed') { activeRunId.current = ''; setRunning(false); onRunState(false); setRunStatus('RUN FAILED'); setSub(event.message ?? 'The agent process failed.'); setResetDisabled(false); cancelRef.current = undefined }
   }
 
-  const begin = async (request: { storyId: string; title: string }) => {
+  const begin = async (request: { storyId: string; title: string; revisionOf?: string; comment?: string }) => {
     if (running || !enabled) return
     const currentGeneration = ++generation.current
-    setRunning(true); onRunState(true); setResetDisabled(true); setStatuses(STAGES.map(() => 'queued')); setLogs(STAGES.map(() => [])); setProgress(0); setTokens(0); setRunStatus('RUNNING')
+    const stages = STAGES_BY_STORY[request.storyId] ?? STAGES
+    setActiveStages(stages)
+    setRunning(true); onRunState(true); setResetDisabled(true); setStatuses(stages.map(() => 'queued')); setLogs(stages.map(() => [])); setProgress(0); setTokens(0); setRunStatus('RUNNING')
     try {
-      const run = await startRun(request.storyId)
-      if (generation.current !== currentGeneration) return
+      const run = await startRun(request.storyId, request.revisionOf ? { revisionOf: request.revisionOf, comment: request.comment } : undefined)
+      if (generation.current !== currentGeneration) { await stopRun(run.id).catch(() => undefined); return }
+      activeRunId.current = run.id
       // Install the stream after the identifier is known; completion carries this run id to PR loading.
       cancelRef.current = streamRunEvents(run.id, event => handleEvent(event, run.id))
-      setSub(`Running ${request.storyId}: ${request.title}`)
+      setSub(request.revisionOf ? `Applying requested changes to ${request.storyId}: ${request.title}` : `Running ${request.storyId}: ${request.title}`)
       document.getElementById('run')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
     } catch (error) { if (generation.current !== currentGeneration) return; setRunning(false); onRunState(false); setRunStatus('RUN FAILED'); setSub(error instanceof Error ? error.message : 'Could not start the run.') }
   }
@@ -63,11 +73,11 @@ export function LiveRun({ enabled, startRequest, onComplete, onRunState, onReset
     if (!startRequest || !enabled) return
     void begin(startRequest)
   }, [startRequest?.nonce, enabled])
-  const reset = () => { generation.current += 1; cancelRef.current?.(); cancelRef.current = undefined; window.dispatchEvent(new CustomEvent('agent-reset')); onReset(); setRunning(false); onRunState(false); setStatuses(STAGES.map(() => 'queued')); setLogs(STAGES.map(() => [])); setProgress(0); setTokens(0); setSub('Nothing is running. Send a story to the agent to start.'); setRunStatus('IDLE'); setResetDisabled(true) }
+  const reset = () => { generation.current += 1; void stopRun(activeRunId.current).catch(() => undefined); activeRunId.current = ''; cancelRef.current?.(); cancelRef.current = undefined; window.dispatchEvent(new CustomEvent('agent-reset')); onReset(); setRunning(false); onRunState(false); setActiveStages(STAGES); setStatuses(STAGES.map(() => 'queued')); setLogs(STAGES.map(() => [])); setProgress(0); setTokens(0); setSub('Nothing is running. Send a story to the agent to start.'); setRunStatus('IDLE'); setResetDisabled(true) }
 
   return <section className="dark pad" id="run" style={{ paddingTop: 0 }}><div className="wrap rail" style={{ paddingTop: 72, borderTop: '1px dashed rgba(255,255,255,.18)' }}>
     <div className="sec-head"><div><div className="tag">[ LIVE RUN ]</div><h2 style={{ marginTop: 12 }}>Six stages, one story.</h2><p id="runSub">{sub}</p></div><button className="btn mint" id="reset" disabled={resetDisabled} onClick={reset}>Reset run</button></div>
-    <div className="steps">{STAGES.map((stage, i) => <article className="step" data-s={statuses[i]} data-reveal key={stage.name} style={{ ['--reveal-delay' as string]: `${(i % 3) * 55}ms` }}><div className="frame hatch"><div className="art"><StageArt index={i}/></div></div><div className="lab"><span>STEP 0{i+1}</span><span className="status">{statuses[i] === 'retry' ? 'retrying' : statuses[i]}</span></div><h3>{stage.name}</h3><p>{stage.desc}</p><div className="log">{logs[i].map((line, index) => <div key={`${index}${line}`}>{line}</div>)}</div></article>)}</div>
+    <div className="steps">{activeStages.map((stage, i) => <article className="step" data-s={statuses[i]} data-reveal key={stage.name} style={{ ['--reveal-delay' as string]: `${(i % 3) * 55}ms` }}><div className="frame hatch"><div className="art"><StageArt index={i}/></div></div><div className="lab"><span>STEP 0{i+1}</span><span className="pill">{ROLE_LABELS[stage.agent]}</span><span className="status">{statuses[i] === 'retry' ? 'retrying' : statuses[i]}</span></div><h3>{stage.name}</h3><p>{stage.desc}</p><div className="log">{logs[i].map((line, index) => <div key={`${index}${line}`}>{line}</div>)}</div></article>)}</div>
     <div className="runbar"><span id="runStatus">{runStatus}</span><div className="progress" aria-hidden="true"><span id="bar" style={{ width: `${progress}%` }}/></div><span id="runCost">tokens {tokens.toLocaleString()} &nbsp;|&nbsp; cost ${(tokens * .000011).toFixed(2)}</span></div>
     <span className="sr-only" aria-live="polite">{runStatus}</span>
   </div></section>
